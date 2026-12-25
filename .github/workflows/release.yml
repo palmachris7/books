@@ -1,0 +1,92 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    outputs:
+      arm_sha: ${{ steps.pkg.outputs.arm_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - id: pkg
+        run: |
+          TAR="books-${{ github.ref_name }}-arm64.tar.gz"
+          tar -czf "$TAR" -C target/release books
+          SHA="$(shasum -a 256 "$TAR" | awk '{print $1}')"
+          echo "arm_sha=$SHA" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: books-${{ github.ref_name }}-arm64.tar.gz
+
+  update-tap:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Homebrew tap formula
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAG: ${{ github.ref_name }}
+          ARM_SHA: ${{ needs.build.outputs.arm_sha }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_key -o IdentitiesOnly=yes"
+          SRC_URL="https://github.com/palmachris7/books/archive/refs/tags/${TAG}.tar.gz"
+          SRC_SHA="$(curl -fsSL "$SRC_URL" | sha256sum | awk '{print $1}')"
+          git clone git@github.com:palmachris7/homebrew-tap.git tap
+          cd tap
+          cat > Formula/books.rb <<EOF
+          class Books < Formula
+            desc "Terminal EPUB & PDF reader with Text, Zen (RSVP), and Kitty/MuPDF Graphic modes"
+            homepage "https://github.com/palmachris7/books"
+            url "https://github.com/palmachris7/books/archive/refs/tags/${TAG}.tar.gz"
+            sha256 "${SRC_SHA}"
+            license "AGPL-3.0-or-later"
+
+            # Apple Silicon macOS: prebuilt binary from GitHub Release (no compiling needed).
+            on_macos do
+              on_arm do
+                url "https://github.com/palmachris7/books/releases/download/${TAG}/books-${TAG}-arm64.tar.gz"
+                sha256 "${ARM_SHA}"
+              end
+
+              on_intel do
+                depends_on "rust" => :build
+              end
+            end
+
+            on_linux do
+              depends_on "rust" => :build
+            end
+
+            def install
+              if OS.mac? && Hardware::CPU.arm?
+                bin.install "books"
+              else
+                system "cargo", "install", *std_cargo_args
+              end
+            end
+
+            test do
+              assert_match "books", shell_output("#{bin}/books --version")
+            end
+          end
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/books.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "books ${TAG}"
+            git push
+          fi

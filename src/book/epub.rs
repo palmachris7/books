@@ -7,11 +7,10 @@ use std::{
 use quick_xml::{Reader, events::Event};
 use zip::ZipArchive;
 
-#[derive(Debug, Default, Clone)]
-pub struct Metadata {
-    pub title: String,
-    pub author: String,
-}
+use super::{
+    Chapter, Metadata,
+    parse::{convert, text as plain_text},
+};
 
 pub fn read_cover(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = File::open(path)?;
@@ -53,14 +52,59 @@ pub fn read_cover(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-pub fn read_chapters(path: &Path) -> io::Result<Vec<String>> {
+pub fn read_book_chapters(path: &Path) -> io::Result<Vec<Chapter>> {
+    let mut chapters = Vec::new();
+    for (idx, html) in read_chapter_html(path)?.into_iter().enumerate() {
+        let doc = convert::HtmlToMarkdownConverter::new().convert(&html);
+        if doc.blocks.is_empty() {
+            continue;
+        }
+        let text = plain_text::render(&doc);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let title = convert::extract_chapter_title(&html)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("Capítulo {}", idx + 1));
+        chapters.push(Chapter {
+            title,
+            text,
+            doc: Some(doc),
+        });
+    }
+    if chapters.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "EPUB has no readable chapters",
+        ));
+    }
+    Ok(chapters)
+}
+
+#[cfg(test)]
+pub fn read_documents(path: &Path) -> io::Result<Vec<super::parse::ast::Document>> {
+    let documents: Vec<_> = read_chapter_html(path)?
+        .iter()
+        .map(|html| convert::HtmlToMarkdownConverter::new().convert(html))
+        .filter(|document| !document.blocks.is_empty())
+        .collect();
+    if documents.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "EPUB has no readable chapters",
+        ));
+    }
+    Ok(documents)
+}
+
+fn read_chapter_html(path: &Path) -> io::Result<Vec<String>> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(io::Error::other)?;
     let opf_path = find_opf_path(&mut archive)?;
     let mut opf = String::new();
     archive.by_name(&opf_path)?.read_to_string(&mut opf)?;
     let mut names = spine_chapters(&opf_path, &opf);
-
     if names.is_empty() {
         for index in 0..archive.len() {
             let entry = archive.by_index(index).map_err(io::Error::other)?;
@@ -71,7 +115,6 @@ pub fn read_chapters(path: &Path) -> io::Result<Vec<String>> {
         }
         names.sort();
     }
-
     let mut chapters = Vec::new();
     for name in names {
         let Ok(mut entry) = archive.by_name(&name) else {
@@ -79,11 +122,7 @@ pub fn read_chapters(path: &Path) -> io::Result<Vec<String>> {
         };
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
-        let html = String::from_utf8_lossy(&bytes);
-        let chapter = html_to_text(&html)?;
-        if !chapter.is_empty() {
-            chapters.push(chapter);
-        }
+        chapters.push(String::from_utf8_lossy(&bytes).into_owned());
     }
     if chapters.is_empty() {
         return Err(io::Error::new(
@@ -180,168 +219,6 @@ fn local_name(name: &[u8]) -> String {
         .next()
         .unwrap_or("")
         .to_string()
-}
-
-fn html_to_text(html: &str) -> io::Result<String> {
-    let html = decode_html_entities(html);
-    let mut reader = Reader::from_str(&html);
-    reader.config_mut().trim_text(false);
-    reader.config_mut().check_end_names = false;
-    let mut output = String::new();
-    let mut ignored = 0usize;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(tag)) => {
-                let name = local_name(tag.name().as_ref()).to_ascii_lowercase();
-                if name == "script" || name == "style" {
-                    ignored += 1;
-                } else if ignored == 0 && is_block_tag(&name) {
-                    paragraph_break(&mut output);
-                }
-            }
-            Ok(Event::End(tag)) => {
-                let name = local_name(tag.name().as_ref()).to_ascii_lowercase();
-                if name == "script" || name == "style" {
-                    ignored = ignored.saturating_sub(1);
-                } else if ignored == 0 && is_block_tag(&name) {
-                    paragraph_break(&mut output);
-                }
-            }
-            Ok(Event::Empty(tag)) if ignored == 0 => {
-                let name = local_name(tag.name().as_ref()).to_ascii_lowercase();
-                if name == "br" || is_block_tag(&name) {
-                    paragraph_break(&mut output);
-                }
-            }
-            Ok(Event::Text(event)) if ignored == 0 => {
-                let value = event
-                    .unescape()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                append_html_text(&mut output, &value);
-            }
-            Ok(Event::Eof) => break,
-            Err(error) if output.is_empty() => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-            }
-            Err(_) => break,
-            _ => {}
-        }
-    }
-    Ok(output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n"))
-}
-
-fn decode_html_entities(html: &str) -> String {
-    let mut output = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(start) = rest.find('&') {
-        output.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest.find(';').filter(|end| *end <= 16) else {
-            output.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let name = &rest[1..end];
-        let decoded = match name {
-            "nbsp" => Some('\u{00a0}'),
-            "mdash" => Some('—'),
-            "ndash" => Some('–'),
-            "alpha" => Some('α'),
-            "Alpha" => Some('Α'),
-            "beta" => Some('β'),
-            "gamma" => Some('γ'),
-            "delta" => Some('δ'),
-            "epsilon" => Some('ε'),
-            "zeta" => Some('ζ'),
-            "eta" => Some('η'),
-            "theta" => Some('θ'),
-            "iota" => Some('ι'),
-            "kappa" => Some('κ'),
-            "lambda" => Some('λ'),
-            "mu" => Some('μ'),
-            "Mu" => Some('Μ'),
-            "nu" => Some('ν'),
-            "omicron" => Some('ο'),
-            "Omicron" => Some('Ο'),
-            "pi" => Some('π'),
-            "rho" => Some('ρ'),
-            "sigma" => Some('σ'),
-            "sigmaf" => Some('ς'),
-            "tau" => Some('τ'),
-            "upsilon" => Some('υ'),
-            "phi" => Some('φ'),
-            "chi" => Some('χ'),
-            "psi" => Some('ψ'),
-            "omega" => Some('ω'),
-            "ensp" => Some('\u{2002}'),
-            "shy" => Some('\u{00ad}'),
-            "rdquo" => Some('”'),
-            "ldquo" => Some('“'),
-            "rsquo" => Some('’'),
-            "lsquo" => Some('‘'),
-            "bullet" => Some('•'),
-            "copy" => Some('©'),
-            "ouml" => Some('ö'),
-            "prime" => Some('′'),
-            "hellip" => Some('…'),
-            _ => None,
-        };
-        if let Some(ch) = decoded {
-            output.push(ch);
-            rest = &rest[end + 1..];
-        } else {
-            output.push('&');
-            rest = &rest[1..];
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
-fn append_html_text(output: &mut String, value: &str) {
-    if value.chars().next().is_some_and(char::is_whitespace)
-        && !output.is_empty()
-        && !output.ends_with([' ', '\n'])
-    {
-        output.push(' ');
-    }
-    output.push_str(&value.split_whitespace().collect::<Vec<_>>().join(" "));
-    if value.chars().last().is_some_and(char::is_whitespace) && !output.is_empty() {
-        output.push(' ');
-    }
-}
-
-fn is_block_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "p" | "div"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "li"
-            | "blockquote"
-            | "section"
-            | "article"
-            | "tr"
-    )
-}
-
-fn paragraph_break(output: &mut String) {
-    while output.ends_with(' ') || output.ends_with('\n') {
-        output.pop();
-    }
-    if !output.is_empty() {
-        output.push_str("\n\n");
-    }
 }
 
 pub fn read_metadata(path: &Path) -> io::Result<Metadata> {
@@ -474,6 +351,49 @@ fn normalize_zip_path(path: PathBuf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        io::{Cursor, Write},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn fixture_epub() -> (PathBuf, Vec<u8>) {
+        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "books-epub-test-{}-{unique}-{}.epub",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = File::create(&path).expect("fixture should be created");
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        zip.start_file("META-INF/container.xml", options).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>"#).unwrap();
+        zip.start_file("OPS/content.opf", options).unwrap();
+        zip.write_all(br#"<package><metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Fixture</dc:title><dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Author</dc:creator></metadata><manifest><item id="cover" href="images/cover.png" media-type="image/png" properties="cover-image"/><item id="chapter" href="text/chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>"#).unwrap();
+        zip.start_file("OPS/text/chapter.xhtml", options).unwrap();
+        zip.write_all(b"<html><body><p>Fixture text.</p></body></html>")
+            .unwrap();
+        let mut image = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+        let image_bytes = image.into_inner();
+        zip.start_file("OPS/images/cover.png", options).unwrap();
+        zip.write_all(&image_bytes).unwrap();
+        zip.finish().unwrap();
+        (path, image_bytes)
+    }
 
     #[test]
     fn follows_opf_spine_order_and_resolves_relative_paths() {
@@ -488,49 +408,73 @@ mod tests {
     }
 
     #[test]
-    fn html_extraction_decodes_common_html_entities() {
+    fn recognizes_html_chapter_extensions_case_insensitively() {
+        assert!(is_html("OPS/chapter.XHTML"));
+        assert!(is_html("chapter.html"));
+        assert!(is_html("chapter.htm"));
+        assert!(!is_html("images/cover.png"));
+    }
+
+    #[test]
+    fn resolves_relative_paths_without_leaving_epub_root() {
         assert_eq!(
-            html_to_text("<p>A&nbsp;&mdash; B &alpha; &ldquo;ok&rdquo;</p>").unwrap(),
-            "A — B α “ok”"
+            resolve_zip_path("OPS/content.opf", "../text/chapter.xhtml"),
+            "text/chapter.xhtml"
+        );
+        assert_eq!(
+            resolve_zip_path("OPS/content.opf", "./text/../text/chapter.xhtml"),
+            "OPS/text/chapter.xhtml"
         );
     }
 
     #[test]
-    fn html_extraction_tolerates_mismatched_closing_tags() {
-        assert_eq!(html_to_text("<p><b>Text</p>").unwrap(), "Text");
-        assert_eq!(html_to_text("<p>Text</p></a>").unwrap(), "Text");
-    }
-
-    #[test]
-    fn html_extraction_preserves_paragraphs_and_decodes_entities() {
-        let text = html_to_text(
-            "<html><body><h1>Title</h1><p>Hello &amp;\n world.</p><p>Next <em>paragraph</em>.</p><script>hidden</script></body></html>",
-        )
-        .unwrap();
-        assert_eq!(text, "Title\n\nHello & world.\n\nNext paragraph.");
-    }
-
-    #[test]
-    fn reads_real_epub_cover() {
-        let path = Path::new("/Users/palmachris7/Documents/Books/Epicuro.epub");
-        let metadata = read_metadata(path).expect("metadata should parse");
-        let cover = read_cover(path).expect("cover should parse");
-        assert!(!metadata.title.is_empty());
-        assert!(cover.is_some(), "cover should be detected");
-        assert!(!cover.unwrap().is_empty());
-    }
-
-    #[test]
-    fn reads_kybalion_cover_with_repeated_package_directory() {
-        let path = Path::new(
-            "/Users/palmachris7/Documents/Books/The Kybalion - a Study of the Hermetic Philosophy of Ancient Egypt and Greece.epub",
+    fn empty_spine_is_detected_before_fallback() {
+        assert!(
+            spine_chapters("OPS/content.opf", "<package><manifest/><spine/></package>").is_empty()
         );
-        let cover = read_cover(path).expect("cover should parse");
-        assert!(cover.is_some(), "Kybalion cover should be detected");
-        let bytes = cover.unwrap();
-        assert!(!bytes.is_empty());
-        let res = image::load_from_memory(&bytes);
-        assert!(res.is_ok(), "Kybalion cover should decode: {:?}", res.err());
+    }
+
+    #[test]
+    fn rejects_epub_with_no_renderable_chapters() {
+        let (path, _) = fixture_epub();
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.start_file("META-INF/container.xml", options).unwrap();
+        zip.write_all(br#"<container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>"#).unwrap();
+        zip.start_file("OPS/content.opf", options).unwrap();
+        zip.write_all(br#"<package><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>"#).unwrap();
+        zip.start_file("OPS/chapter.xhtml", options).unwrap();
+        zip.write_all(b"<html><body></body></html>").unwrap();
+        zip.finish().unwrap();
+        assert_eq!(
+            read_documents(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_structured_fixture_chapters() {
+        let (path, _) = fixture_epub();
+        let documents = read_documents(&path).expect("EPUB documents should parse");
+        assert!(!documents.is_empty());
+        assert!(!documents[0].blocks.is_empty());
+        let chapters = read_book_chapters(&path).expect("EPUB chapters should parse");
+        assert_eq!(chapters.len(), 1);
+        assert!(chapters[0].text.contains("Fixture text."));
+        assert_eq!(chapters[0].title, "Capítulo 1");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_fixture_metadata_and_cover() {
+        let (path, expected_image) = fixture_epub();
+        let metadata = read_metadata(&path).expect("metadata should parse");
+        let cover = read_cover(&path).expect("cover should parse");
+        assert_eq!(metadata.title, "Fixture");
+        assert_eq!(metadata.author, "Author");
+        assert_eq!(cover, Some(expected_image));
+        fs::remove_file(path).unwrap();
     }
 }
 

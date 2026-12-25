@@ -2,10 +2,22 @@
 name = "books"
 version = "0.1.0"
 edition = "2024"
+description = "Terminal EPUB & PDF reader with Text, Zen (RSVP), and Kitty/MuPDF Graphic modes."
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/palmachris7/books"
+homepage = "https://github.com/palmachris7/books"
 
 [dependencies]
 crossterm = "0.28"
+mupdf = { version = "0.8", default-features = false, features = ["epub", "html", "base14-fonts", "system-fonts"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+regex = "1.10"
+unicode-width = "0.2"
+textwrap = "0.16"
+roxmltree = "0.18"
+base64-simd = "0.8"
 quick-xml = "0.37"
 ratatui = "0.29"
 ratatui-image = "8"
